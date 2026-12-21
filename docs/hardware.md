@@ -94,6 +94,10 @@
 
 > **Note:** Left and right units use identical hardware and firmware. The unit's
 > role (left vs. right) is configured via NVS at first boot or via the companion app.
+>
+> **Note:** Both pods rotate their screen content **120°** for the oblique dash-mount
+> orientation, via LVGL's antialiased object transform (`DISPLAY_ROTATION_DEG`). See
+> `left/README.md` §"Display Rotation" for the rationale and tuning.
 
 ---
 

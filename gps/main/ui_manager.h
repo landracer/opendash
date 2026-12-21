@@ -55,6 +55,16 @@ esp_err_t ui_manager_init(const opendash_display_layout_t *layout);
 esp_err_t ui_manager_start(void);
 
 /**
+ * @brief Suspend the LVGL render + update tasks for a BLE OTA window.
+ *
+ * Called before opendash_bt_ota_enter() to stop the ~100 FPS QSPI AMOLED
+ * render (core 1) so it no longer starves the BT controller's HCI link.
+ * Not reversible in this boot — the node reboots at the end of the OTA
+ * session. Mirrors ui_manager_suspend() on LEFT/RIGHT.
+ */
+void ui_manager_suspend(void);
+
+/**
  * @brief Update a data point value on the display.
  *
  * Called by the I2C node when values are pushed from the Center display.

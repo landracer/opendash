@@ -1,8 +1,9 @@
 <!-- Licensed under Sovereign Individual License v1.0 — see LICENSE file -->
 # OpenDash Changelog
 
-> **Last updated:** 2026-10-21 — dated-header rollout (convention: see PROJECT_INDEX header). Content
-> unchanged in this pass; content changes stay recorded in git history and the audit ledger.
+> **Last updated:** 2026-12-13 — GPS BLE-OTA reliability fix (NimBLE host pinned
+> to core 1, matching the working Left/Right nodes) added to [Unreleased].
+> Prior: 2026-12-07 (Center 180° rotation + center BLE-OTA WDT crash fix).
 
 >
 > **Versioning policy.** Public versioning starts at **v0.1.0 (2026-10-02)** — the first
@@ -20,6 +21,31 @@
 
 ### Added
 
+- **Left/Right gauge 120° dash-mount rotation (2026-12-05):** the two 2.8" round
+  pods mount at an oblique dash angle, so their screen content is now **rotated
+  120° (clockwise)** in software. LVGL's native `lv_display_set_rotation()` only
+  supports 0/90/180/270°, so the arbitrary angle uses LVGL's **antialiased object
+  transform** (a full rotation matrix — smooth, not the blocky pixel permutation)
+  applied to the `screen_gauge` + `screen_odo` roots. Config:
+  `DISPLAY_ROTATION_DEG` in `left/main/display_init.h` (default 120;
+  build-override `idf.py build -DDISPLAY_ROTATION_DEG=<deg>`); implemented as
+  `display_apply_rotation()` in `left/main/display_init.c`, applied in
+  `ui_manager_init()`; mirrored on `right/`. Touch input is not inverse-rotated
+  (cycle screens via the BOOT button); the transient BLE-OTA screen is unrotated.
+  Documented in the Left/Right READMEs + PROJECT_INDEX §Display Rotation.
+- **Center 180° dash-mount rotation — UI + splash (2026-12-07):** the 4.3"
+  center cluster mounts upside-down, so its content is now **rotated 180°**.
+  180° *is* a 90°-multiple (unlike left/right's 120°), but
+  `lv_display_set_rotation()` **breaks the center's
+  `LV_DISPLAY_RENDER_MODE_DIRECT` + double-framebuffer flush path and leaves a
+  blank panel** — so the center uses the same antialiased **object transform**
+  as left/right: `display_apply_rotation(screen, deg)` in
+  `center/main/display_init.c`. Applied to BOTH the main UI screen
+  (`ui_manager_init()`) and the **boot splash** (`show_splash_screen()` in
+  `center/main/main.c` — previously the splash rendered at 0° while the UI was
+  at 180°, the jarring boot flip). Config: `DISPLAY_ROTATION_DEG` in
+  `center/main/display_init.h` (default **180**; override
+  `idf.py build -DDISPLAY_ROTATION_DEG=<deg>`, 0 = off). Verified on hardware.
 - **GPS iteration-9 config audit + mandatory-mod canon (2026-10-19):** with the
   real command channel, the module's config was read out live: min-SNR mask =
   9 dB (factory default), `$PAIR067` search mode = GPS/GLO/GAL/BDS/QZSS all
@@ -166,6 +192,34 @@
 - Every `xTaskCreate*` call site now checks its return value and cleans up on
   failure (bt_ota worker, MD UART RX, SD logger flush, ota_serial_cmd,
   boost_live push) — previously silent on failure.
+- **GPS BLE-OTA reliability — NimBLE host core pinning (2026-12-13):** the GPS
+  would advertise in OTA mode but a client `connect()` then failed, or the node
+  WDT-rebooted mid-handshake with `gps_broadcast`/`IDLE0` blocked on **CPU 0**.
+  Root cause: the GPS's `sdkconfig` pinned the NimBLE **host** to **core 0**
+  (`CONFIG_BT_NIMBLE_PINNED_TO_CORE 0`) — the same core as its own `imu_task`
+  (~100 Hz) and `gps_broadcast` — so under sensor load the host was starved and
+  the BLE link setup timed out. The working Left/Right nodes pin the host to
+  **core 1** (matching the controller), which is the documented recipe (this
+  changelog, 2026-10-08 entry). Fixed in `gps/sdkconfig`: `BT_NIMBLE_PINNED_TO_CORE`
+  `0→1` (host → core 1, same as Left/Right) and `CONFIG_BT_NIMBLE_ACL_BUF_COUNT`
+  `24→32` (match the working nodes). Rebuilt + flashed (`opendash_gps.bin`, 11%
+  free); the generated `sdkconfig.h` confirms `CONFIG_BT_NIMBLE_PINNED_TO_CORE 1`.
+  Runtime connect+transfer verification is pending the center being reachable on
+  the same subnet — the GPS is a slave with **no** direct/UART OTA trigger (only
+  the center's ESP-NOW `ENTER_BT_OTA`), so it must be triggered over the air to
+  exercise the BLE path.
+- **Center BLE-OTA task-WDT crash (2026-12-07):** the center was rebooting
+  mid-transfer with `task_wdt: ui_task` — a *suspended* LVGL task that was still
+  subscribed to the ~5 s task watchdog could no longer call
+  `esp_task_wdt_reset()`, so the WDT fired while the client was still pushing.
+  Two-part fix: `esp_task_wdt_delete(ui_task_handle)` in
+  `center/main/ui_manager.c` `ui_manager_suspend()` (drop the subscription
+  before parking the task) **and** `esp_task_wdt_deinit()` in
+  `common/src/opendash_bt_ota.c` `opendash_bt_ota_enter()` (once the radio is
+  torn down, ESP-NOW's bcast/recv tasks block forever in
+  `opendash_espnow_recv()` and never feed the WDT; the node always
+  `esp_restart()`s at the end, so disabling is safe). The center now stays up
+  for the full ~3.5 MB transfer.
 - **Node health honesty fix**: heartbeat-mode nodes (GPS, pods, relay/MOS) no
   longer stay ONLINE forever once heard, and NVS restore no longer marks
   never-heard-on-this-boot nodes as instantly ONLINE. A node now goes
@@ -175,6 +229,15 @@
 
 ### Verified on hardware
 
+- **Center self-OTA validated end-to-end (2026-12-07):** pushed
+  `center/build/opendash_center.bin` (3,473,744 B) to the center over BLE via
+  `ota self` → `ble_ota.py --chunk-size 512 --connect-retries 6` → 100% (err=0)
+  → VERIFYING → COMPLETE → `esp_restart()` → clean boot into `ota_0`. Post-OTA
+  health: ESP-NOW running, UI up, `Rotation applied: 180 deg`, zero errors, no
+  crash-loop. The center image is larger than the ~2.4 MB pods, so it needs
+  512-byte chunks + a generous client cap — a 384-byte / 400 s attempt had
+  timed out in-flight (~7 min); resume (the 0xFF04 OFFSET char) picked up the
+  same offset on reconnect instead of re-erasing.
 - **Fleet bring-up complete (2026-10-06)**: all 11 firmware nodes flashed with
   baseline-tree firmware and boot-verified by firmware tag — 6 displays via
   per-board USB-serial (by-id resolved) and all 5 relay/MOS controllers via

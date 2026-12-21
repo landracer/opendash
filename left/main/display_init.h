@@ -17,6 +17,7 @@
 #include "esp_err.h"
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "lvgl.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -27,6 +28,21 @@ extern "C" {
  * ──────────────────────────────────────────────────────────────────────────── */
 #define LCD_H_RES   480
 #define LCD_V_RES   480
+
+/* ────────────────────────────────────────────────────────────────────────────
+ * Display Rotation — dash-mount orientation (arbitrary angle)
+ *
+ * LVGL's native lv_display_set_rotation() only supports 0/90/180/270 (a cheap
+ * pixel permutation).  These gauges sit at ~120° in the dash — an arbitrary
+ * angle LVGL cannot express natively — so we rotate the screen content via
+ * LVGL's antialiased object transform instead (see display_apply_rotation()).
+ *
+ * 0 = no rotation; otherwise clockwise degrees (e.g. 120).
+ * Override at build time:  idf.py build -DDISPLAY_ROTATION_DEG=115
+ * ──────────────────────────────────────────────────────────────────────────── */
+#ifndef DISPLAY_ROTATION_DEG
+#define DISPLAY_ROTATION_DEG  120   /* 120° = dash cluster mount (left/right) */
+#endif
 
 /* ────────────────────────────────────────────────────────────────────────────
  * I2C Master Bus — shared by TCA9554 + GT911 (+ QMI8658, PCF85063 if needed)
@@ -163,6 +179,18 @@ esp_err_t display_set_brightness(uint8_t brightness);
  * after OTA completes.
  */
 void display_pause_for_ota(void);
+
+/**
+ * @brief Rotate an LVGL object (typically a screen root) by an arbitrary angle.
+ *
+ * Uses LVGL's antialiased object transform — works for ANY angle (not just
+ * 0/90/180/270) and is not blocky.  0° clears the rotation.  Pivot is the
+ * object's center so it rotates in place.
+ *
+ * @param screen  LVGL object to rotate (NULL-safe).
+ * @param deg     Clockwise degrees (e.g. 120).
+ */
+void display_apply_rotation(lv_obj_t * screen, int deg);
 
 /**
  * @brief Lock LVGL mutex for thread-safe access.

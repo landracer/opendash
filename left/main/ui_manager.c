@@ -55,6 +55,7 @@
  */
 
 #include "ui_manager.h"
+#include "display_init.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -798,6 +799,13 @@ esp_err_t ui_manager_init(const opendash_display_layout_t *layout)
 
     create_gauge_screen();
     create_odo_screen();
+
+    /* Rotate both screens for the dash-mount orientation (120° for left/right).
+     * Arbitrary angle → LVGL antialiased object transform (see display_init). */
+#if DISPLAY_ROTATION_DEG
+    display_apply_rotation(screen_gauge, DISPLAY_ROTATION_DEG);
+    display_apply_rotation(screen_odo, DISPLAY_ROTATION_DEG);
+#endif
 
     /* Register touch swipe on both screens */
     lv_obj_add_event_cb(screen_gauge, touch_swipe_handler, LV_EVENT_PRESSED, NULL);

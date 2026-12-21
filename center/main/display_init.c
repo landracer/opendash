@@ -941,6 +941,12 @@ static esp_err_t lvgl_init(void)
     /* DIRECT render mode: LVGL writes into one FB while the other is displayed.
      * Combined with the vsync-gated flush callback, this eliminates tearing. */
     lv_display_set_buffers(lvgl_disp, fb0, fb1, fb_size, LV_DISPLAY_RENDER_MODE_DIRECT);
+
+    /* Display rotation (0/90/180/270°) for dash-mount orientation is applied
+     * per-screen via display_apply_rotation() in ui_manager (LVGL object
+     * transform) — NOT lv_display_set_rotation().  The display-level API
+     * breaks this DIRECT-mode + double-framebuffer flush path and leaves a
+     * blank panel.  Mirrors the proven left/right approach. */
     
     /* Create and start LVGL tick timer */
     const esp_timer_create_args_t lvgl_tick_timer_args = {
@@ -957,6 +963,29 @@ static esp_err_t lvgl_init(void)
     ESP_LOGI(TAG, "  Framebuffer size: %zu KB each", fb_size / 1024);
     
     return ESP_OK;
+}
+
+/**
+ * Rotate an LVGL object (a screen root here) by an arbitrary angle using
+ * LVGL's antialiased object transform.  LVGL 9.x expresses transform rotation
+ * in 0.1-degree units, so 1° = 10 (NOT quarter-degrees — that gave 72° for a
+ * 180° request).  Pivot at the object center → rotates in place.
+ * Works for any angle (180°, 120°, …) — not just 0/90/180/270.
+ *
+ * Use this (per-screen) rather than lv_display_set_rotation(): the latter does
+ * not compose with this DIRECT-mode + double-framebuffer flush callback and
+ * leaves the panel blank.  Mirrors left/main/display_init.c.
+ */
+void display_apply_rotation(lv_obj_t * screen, int deg)
+{
+    if (!screen) return;
+    /* Guarantee the transform layer spans the whole panel (screens normally
+     * auto-size to the display; setting it explicitly is harmless). */
+    lv_obj_set_size(screen, LCD_H_RES, LCD_V_RES);
+    lv_obj_set_style_transform_rotation(screen, deg * 10, LV_STATE_DEFAULT);
+    lv_obj_set_style_transform_pivot_x(screen, LCD_H_RES / 2, LV_STATE_DEFAULT);
+    lv_obj_set_style_transform_pivot_y(screen, LCD_V_RES / 2, LV_STATE_DEFAULT);
+    ESP_LOGI(TAG, "Rotation applied: %d deg on screen %p", deg, (void *)screen);
 }
 
 /**
@@ -1087,6 +1116,24 @@ lv_display_t *display_get_lvgl_disp(void)
  * @param brightness Brightness level 0-100 (0 = off, 100 = max)
  * @return ESP_OK on success, error code on failure.
  */
+void display_pause_for_ota(void)
+{
+    /* Blank the backlight first so the deleted panel doesn't hold the LEDC
+     * channel at a non-zero duty (matches the gauge-pod implementation). */
+    display_set_brightness(0);
+
+    /* The 800x480 RGB panel drives a continuous PSRAM DMA bounce-buffer engine.
+     * On the gauge pods this bandwidth starves the BLE controller's HCI link
+     * (LL Connection Complete never reaches the NimBLE host). Delete the panel
+     * to cut the DMA traffic for the remainder of the OTA window — the node
+     * esp_restart()s at the end of opendash_bt_ota_enter() either way. */
+    if (panel_handle) {
+        esp_lcd_panel_del(panel_handle);
+        panel_handle = NULL;
+        ESP_LOGW(TAG, "RGB panel deleted to free radio bandwidth for BLE OTA");
+    }
+}
+
 esp_err_t display_set_brightness(uint8_t brightness)
 {
     if (brightness > 100) {

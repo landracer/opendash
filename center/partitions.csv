@@ -1,10 +1,17 @@
 # OpenDash Center Display - Custom Partition Table
-# Binary size is ~2MB due to embedded splash/background images
-# Expanded factory partition to 4MB to accommodate future code growth
-# Note: Using 16MB flash (ESP32-S3-WROOM-1-N16R8)
+# 16MB flash (ESP32-S3-WROOM-1-N16R8). App is ~3.3MB (embedded splash +
+# background images), so each app partition is sized 4MB (2.5MB would be too
+# small — see left/partitions.csv which hosts a 2.4MB app).
+# A/B OTA (factory + ota_0 + ota_1) mirrors the proven left/right pattern; the
+# otadata partition holds the boot index so esp_ota_get_next_update_partition()
+# (common/src/opendash_bt_ota.c) can target the correct slot. Rollback stays
+# disabled, matching left/right (CONFIG_APP_ROLLBACK_ENABLE is not set).
 #
 # Name,   Type, SubType, Offset,   Size,    Flags
-nvs,      data, nvs,     0x9000,   0x6000,
-phy_init, data, phy,     0xf000,   0x1000,
+nvs,      data, nvs,     0x9000,   0x4000,
+phy_init, data, phy,     0xd000,   0x1000,
+otadata,  data, ota,     0xe000,   0x2000,
 factory,  app,  factory, 0x10000,  0x400000,
-storage,  data, spiffs,  0x410000, 0xBF0000,
+ota_0,    app,  ota_0,   0x410000, 0x400000,
+ota_1,    app,  ota_1,   0x810000, 0x400000,
+storage,  data, spiffs,  0xC10000, 0x3F0000,

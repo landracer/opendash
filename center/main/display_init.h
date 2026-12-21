@@ -33,7 +33,33 @@ extern "C" {
  *
  * @return ESP_OK on success, error code on failure.
  */
+/* ────────────────────────────────────────────────────────────────────────────
+ * Display Rotation — Compensate for physical mounting orientation in the dash.
+ * Set to 0, 90, 180, or 270 degrees clockwise.  Center ships at 180° (flipped).
+ * Override at build time:  idf.py build -DDISPLAY_ROTATION_DEG=90
+ * ──────────────────────────────────────────────────────────────────────────── */
+#ifndef DISPLAY_ROTATION_DEG
+#define DISPLAY_ROTATION_DEG  180   /* 180 = flipped (dash cluster mount) */
+#endif
+
 esp_err_t display_init(void);
+
+/**
+ * @brief Rotate an LVGL screen root by an arbitrary angle for dash-mount
+ *        orientation, using LVGL's antialiased object transform.
+ *
+ * Works for any angle (0/90/180/270 or e.g. 120) — not just 0/90/180/270 —
+ * and keeps the picture smooth (no blocky nearest-neighbour).  0° clears it.
+ * Pivot is the object's center so it rotates in place.  Mirrors the proven
+ * left/right implementation (left/main/display_init.c display_apply_rotation).
+ *
+ * NOTE: use this, NOT lv_display_set_rotation() — the display-level API breaks
+ * this DIRECT-mode + double-framebuffer flush path and leaves a blank panel.
+ *
+ * @param screen The LVGL screen root to rotate.
+ * @param deg    Clockwise degrees (0 to clear).
+ */
+void display_apply_rotation(lv_obj_t * screen, int deg);
 
 /**
  * @brief Lock LVGL mutex for thread-safe access
@@ -87,6 +113,12 @@ i2c_master_bus_handle_t display_get_i2c_bus(void);
 /* Live pixel-clock change in Hz (console 'pclk <MHz>'); see the refresh
  * bandwidth note in display_init.c before raising above ~18 MHz. */
 esp_err_t display_init_set_pclk(uint32_t freq_hz);
+
+/* Quiesce the panel for a BLE OTA window: blank the backlight and delete the
+ * RGB panel so its PSRAM DMA no longer contends with the BLE controller.
+ * Mirrors display_pause_for_ota() on the gauge pods. Not reversible in this
+ * boot — the node reboots at the end of the OTA session. */
+void display_pause_for_ota(void);
 
 #ifdef __cplusplus
 }

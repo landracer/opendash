@@ -6,6 +6,7 @@
 idf_component_register(
     SRCS
         "main.c"
+        "../../common/src/opendash_bt_ota.c"
         "display_init.c"
         "ui_manager.c"
         "espnow_master.c"
@@ -28,6 +29,11 @@ idf_component_register(
         esp_driver_gpio
         esp_driver_ledc
         esp_driver_i2c
+        esp_wifi
+        esp_event
+        app_update
+        nvs_flash
+        bt
         freertos
     WHOLE_ARCHIVE
 )

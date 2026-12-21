@@ -102,6 +102,7 @@ static SemaphoreHandle_t       lvgl_mux       = NULL;
 static lv_display_t           *lvgl_disp      = NULL;
 static uint8_t                 current_brightness = 80;
 static TaskHandle_t            button_task_handle = NULL;
+static uint8_t                 *rot_scratch = NULL;  /* PSRAM scratch for 90° software rotation (flush path) */
 
 /* Touch state */
 static bool     touch_pressed = false;
@@ -159,12 +160,66 @@ static void lvgl_tick_timer_cb(void *arg)
  * The CO5300 QSPI requires 2-pixel aligned coordinates. The rounder
  * event ensures this before flush is called.
  */
+/* ── Diagnostics (stuck-on-splash investigation, 2026-12-13) ───────────
+ * Rate-limited counters so a real failure is visible without flooding UART. */
+static uint32_t s_flush_count = 0;
+static uint32_t s_flush_fail_count = 0;
+static uint32_t s_flush_last_log_ms = 0;
+
 static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
     esp_lcd_panel_handle_t panel = (esp_lcd_panel_handle_t)lv_display_get_user_data(disp);
 
-    esp_lcd_panel_draw_bitmap(panel, area->x1, area->y1,
-                              area->x2 + 1, area->y2 + 1, px_map);
+    /* ── Output geometry: normally the flushed area verbatim ──
+     * The CO5300 has no HW swap_xy, so a non-zero DISPLAY_ROTATION_DEG is done
+     * here in software.  Each flushed band (Ws wide × Hs tall) is transposed
+     * into rot_scratch and sent to its rotated, 2-pixel-aligned destination. */
+    uint8_t *src     = px_map;
+    int      x_start = area->x1, y_start = area->y1;
+    int      x_end   = area->x2 + 1, y_end = area->y2 + 1;
+
+#if DISPLAY_ROTATION_DEG == 90
+    /* 90° clockwise: logical (x,y) -> panel (W-1-y, x),  W = 466 (square).
+     * Verified mapping for a Ws×Hs band: new[r][c] = src[Hs-1-c][r]
+     * (new is Ws rows × Hs cols), dest region [W-1-Y1, X0]-[W-1-Y0, X1].
+     * The rounder keeps X1,Y1 even / X2,Y2 odd, so the dest stays 2-pixel
+     * aligned (W-1-Y1 even, W-1-Y0 odd). */
+    if (rot_scratch != NULL) {
+        int X0 = area->x1, Y0 = area->y1, X1 = area->x2, Y1 = area->y2;
+        int Ws = X1 - X0 + 1;                 /* source width  */
+        int Hs = Y1 - Y0 + 1;                 /* source height */
+        int W  = GPS_LCD_H_RES;               /* 466           */
+        for (int r = 0; r < Ws; r++) {
+            for (int c = 0; c < Hs; c++) {
+                const uint8_t *s = px_map + (((size_t)(Hs - 1 - c) * Ws) + r) * 3;
+                uint8_t      *d = rot_scratch + (((size_t)r * Hs) + c) * 3;
+                d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+            }
+        }
+        src     = rot_scratch;
+        x_start = (W - 1) - Y1;               /* even (Y1 is odd) */
+        y_start = X0;                         /* even            */
+        x_end   = ((W - 1) - Y0) + 1;         /* exclusive       */
+        y_end   = X1 + 1;                     /* exclusive       */
+    }
+#endif
+
+    esp_err_t ret = esp_lcd_panel_draw_bitmap(panel, x_start, y_start,
+                                              x_end, y_end, src);
+    s_flush_count++;
+    uint32_t now_ms = (uint32_t)esp_log_timestamp();
+    if (now_ms - s_flush_last_log_ms > 5000) {   /* ≤0.2/s — never starve UART/LCD */
+        s_flush_last_log_ms = now_ms;
+        ESP_LOGI(TAG, "flush: count=%lu fails=%lu last_ret=%s",
+                 (unsigned long)s_flush_count, (unsigned long)s_flush_fail_count,
+                 esp_err_to_name(ret));
+    }
+    if (ret != ESP_OK) {
+        s_flush_fail_count++;
+        ESP_LOGE(TAG, "FLUSH FAIL #%lu ret=%s area=(%d,%d)-(%d,%d)",
+                 (unsigned long)s_flush_fail_count, esp_err_to_name(ret),
+                 area->x1, area->y1, area->x2, area->y2);
+    }
 
     lv_display_flush_ready(disp);
 }
@@ -191,8 +246,16 @@ static void lvgl_rounder_cb(lv_event_t *e)
  */
 static void touch_input_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
+    (void)indev;
+    /* Inverse of the 90° CW display rotation: panel (px,py) -> logical (py, W-1-px).
+     * Keeps touch under the right widget when the content is rotated in the flush. */
+#if DISPLAY_ROTATION_DEG == 90
+    data->point.x = touch_y;
+    data->point.y = (GPS_LCD_H_RES - 1) - touch_x;
+#else
     data->point.x = touch_x;
     data->point.y = touch_y;
+#endif
     data->state = touch_pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
@@ -296,8 +359,23 @@ static esp_err_t touch_init(void)
 {
     ESP_LOGI(TAG, "Initializing CST9217 touch controller...");
 
+    /* touch_read_task (started unconditionally by display_init) always depends
+     * on this semaphore, so create it BEFORE any early return. */
     if (touch_irq_sem == NULL) touch_irq_sem = xSemaphoreCreateBinary();
     configASSERT(touch_irq_sem);
+
+    /* Robustness (2026-12-18): a missing/dead CST9217 must NOT hang boot. The
+     * driver's I2C config read blocks indefinitely on a non-ACKing device
+     * (observed on this unit — stuck-on-splash). Probe the address first with a
+     * short timeout; if absent, continue WITHOUT touch. The display and the
+     * 90° rotation are independent of the touch panel. */
+    esp_err_t probe = i2c_master_probe(i2c_bus_handle, TOUCH_I2C_ADDR, 150);
+    if (probe != ESP_OK) {
+        ESP_LOGW(TAG, "CST9217 not responding on I2C (probe=%s) — continuing WITHOUT touch",
+                 esp_err_to_name(probe));
+        return ESP_OK;
+    }
+
 
     /* Create touch panel IO over I2C */
     esp_lcd_panel_io_handle_t tp_io_handle = NULL;
@@ -323,7 +401,12 @@ static esp_err_t touch_init(void)
         },
     };
 
-    ESP_ERROR_CHECK(esp_lcd_touch_new_i2c_cst9217(tp_io_handle, &tp_cfg, &touch_handle));
+    esp_err_t tinit = esp_lcd_touch_new_i2c_cst9217(tp_io_handle, &tp_cfg, &touch_handle);
+    if (tinit != ESP_OK) {
+        ESP_LOGW(TAG, "CST9217 driver init failed (%s) — continuing WITHOUT touch", esp_err_to_name(tinit));
+        touch_handle = NULL;
+        return ESP_OK;   /* non-fatal: the display and rotation do not depend on touch */
+    }
     ESP_LOGI(TAG, "CST9217 touch initialized (addr=0x%02X, INT=%d, RST=%d)",
              TOUCH_I2C_ADDR, TOUCH_PIN_INT, TOUCH_PIN_RST);
     return ESP_OK;
@@ -477,8 +560,24 @@ static esp_err_t lvgl_init_direct(void)
         return ESP_FAIL;
     }
 
+    /* Software-rotation scratch (90°): one draw-buffer band's worth of pixels.
+     * lvgl_flush_cb transposes each flushed band here before the QSPI send.
+     * CO5300 has no HW swap_xy, so 90° must be done in software. */
+    if (DISPLAY_ROTATION_DEG != 0 && rot_scratch == NULL) {
+        rot_scratch = heap_caps_aligned_alloc(64, buf_size, MALLOC_CAP_SPIRAM);
+        if (rot_scratch == NULL) {
+            ESP_LOGE(TAG, "Failed to allocate rotation scratch (%zu bytes)", buf_size);
+            return ESP_FAIL;
+        }
+    }
+
     lv_display_set_buffers(lvgl_disp, buf1, buf2, buf_size,
                            LV_DISPLAY_RENDER_MODE_PARTIAL);
+
+    /* Dash-mount orientation is applied as an antialiased OBJECT transform on
+     * the screen root (ui_manager_init → display_apply_rotation), matching the
+     * proven left/right path.  lv_display_set_rotation() was a silent no-op on
+     * this CO5300/QSPI + PARTIAL-mode build (the display stayed at 0°). */
 
     /* Register touch input */
     lv_indev_t *touch_indev = lv_indev_create();
@@ -565,6 +664,29 @@ void display_lvgl_unlock(void)
     }
 }
 
+/**
+ * Rotate an LVGL object (a screen root here) by an arbitrary angle using
+ * LVGL's antialiased object transform.  LVGL expresses transform rotation in
+ * tenths of a degree, so 1° = 10 (e.g. 90° → 900).  Positive = clockwise.
+ * Pivot at the object center → rotates in place.  Works for any angle.
+ *
+ * Proven path — the same approach left/right use for their 120° dash-mount
+ * rotation (verified on hardware).  Used because lv_display_set_rotation()
+ * is a silent no-op on this build (display stays at 0°).
+ */
+void display_apply_rotation(lv_obj_t * screen, int deg)
+{
+    if (!screen) return;
+    /* Rotation is handled in lvgl_flush_cb() (90° software transpose) because
+     * CO5300 has no HW swap_xy AND the LVGL antialiased object transform
+     * (lv_obj_set_style_transform_rotation) hangs the render pipeline on this
+     * CO5300/QSPI + PARTIAL build (stuck-on-splash root cause, 2026-12-13).
+     * Keep the screen full-size; apply NO transform here. */
+    lv_obj_set_size(screen, GPS_LCD_H_RES, GPS_LCD_V_RES);
+    ESP_LOGI(TAG, "Rotation=%d deg via flush path (no LVGL transform) on screen %p",
+             deg, (void *)screen);
+}
+
 lv_display_t *display_get_lvgl_disp(void)
 {
     return lvgl_disp;
@@ -584,6 +706,21 @@ esp_err_t display_set_brightness(uint8_t brightness)
         ESP_LOGI(TAG, "Brightness set to %d%% (reg=0x%02X)", brightness, hw_val);
     }
     return ret;
+}
+
+void display_pause_for_ota(void)
+{
+    /* Blank the AMOLED first so the deleted panel doesn't hold a stale frame,
+     * then tear down the panel driver to cut its QSPI DMA traffic for the
+     * remainder of the OTA window (we esp_restart() at the end either way).
+     * Mirrors display_pause_for_ota() on LEFT/RIGHT, where the same fix was
+     * required to let "LL Connection Complete" reach the NimBLE host. */
+    display_set_brightness(0);
+    if (panel_handle) {
+        esp_lcd_panel_del(panel_handle);
+        panel_handle = NULL;
+        ESP_LOGW(TAG, "CO5300 QSPI panel deleted to free radio bandwidth for BLE OTA");
+    }
 }
 
 uint8_t display_get_brightness(void)

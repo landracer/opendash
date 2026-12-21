@@ -205,6 +205,16 @@ static void dispatch_message(const opendash_espnow_event_t *evt,
                         lv_screen_load(ota_scr);
                         display_lvgl_unlock();
                     }
+                    /* Let the "WAITING FOR OTA" screen paint, then quiesce LVGL
+                     * and tear down the QSPI panel before handing the 2.4 GHz
+                     * radio to NimBLE. Mirrors the ui_manager_suspend() +
+                     * display_pause_for_ota() sequence LEFT/RIGHT use before
+                     * opendash_bt_ota_enter(). Without it, the ~100 FPS AMOLED
+                     * render starves the BT controller's HCI link and the BLE
+                     * client can't complete its connection. */
+                    vTaskDelay(pdMS_TO_TICKS(300));
+                    ui_manager_suspend();
+                    display_pause_for_ota();
                     opendash_bt_ota_enter(OPENDASH_NODE_GPS,
                                           s_center_mac_known ? s_center_mac : NULL);
                     break;

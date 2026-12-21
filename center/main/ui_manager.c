@@ -3835,6 +3835,13 @@ static esp_err_t create_screen_layout(void)
     lv_obj_set_style_bg_color(screen_layout.screen, lv_color_hex(0x000000), 0);
     lv_obj_clear_flag(screen_layout.screen, LV_OBJ_FLAG_SCROLLABLE);  /* Prevent layout shifting */
     lv_obj_add_flag(screen_layout.screen, LV_OBJ_FLAG_CLICKABLE);     /* Required for touch events in LVGL 9 */
+
+    /* Rotate the whole screen for dash-mount orientation (180° = flipped).
+     * Uses LVGL object transform (proven in left/right), NOT lv_display_set_rotation
+     * which blanks the panel under this DIRECT-mode flush path.  0 = no rotation. */
+#if DISPLAY_ROTATION_DEG
+    display_apply_rotation(screen_layout.screen, DISPLAY_ROTATION_DEG);
+#endif
     
     /* Add optional background image */
 #if HAS_BACKGROUND_IMAGE
@@ -4283,6 +4290,21 @@ esp_err_t ui_manager_init(const opendash_display_layout_t *layout)
     ESP_LOGI(TAG, "Modes: ENGINE, GPS, MULTIDISPLAY, RELAY, BMS, OBD, CONFIG (%d total)", DISPLAY_MODE_COUNT);
     
     return ESP_OK;
+}
+
+void ui_manager_suspend(void)
+{
+    if (ui_task_handle) {
+        /* ui_task() subscribes to the task WDT (esp_task_wdt_add) so heavy LVGL
+         * renders don't trip it. A SUSPENDED task can no longer call
+         * esp_task_wdt_reset(), so if it stayed subscribed the ~5 s WDT would
+         * fire and reboot the board mid-OTA (observed crash: "task_wdt: ui_task").
+         * We always esp_restart() at the end of OTA anyway, so drop the
+         * subscription before parking the task. */
+        esp_task_wdt_delete(ui_task_handle);
+        vTaskSuspend(ui_task_handle);
+        ESP_LOGW(TAG, "UI task suspended (BLE OTA)");
+    }
 }
 
 esp_err_t ui_manager_start(void)

@@ -707,6 +707,25 @@ void display_lvgl_unlock(void)
     }
 }
 
+/**
+ * Rotate an LVGL object (a screen root here) by an arbitrary angle using
+ * LVGL's antialiased object transform.  LVGL expresses transform rotation in
+ * tenths of a degree, so 1° = 10 (e.g. 120° → 1200).  Pivot at the object
+ * center → rotates in place.
+ * Works for any angle (120°, 115°, 240°…) — not just 0/90/180/270.
+ */
+void display_apply_rotation(lv_obj_t * screen, int deg)
+{
+    if (!screen) return;
+    /* Guarantee the transform layer spans the whole panel (screens normally
+     * auto-size to the display; setting it explicitly is harmless). */
+    lv_obj_set_size(screen, LCD_H_RES, LCD_V_RES);
+    lv_obj_set_style_transform_rotation(screen, deg * 10, LV_STATE_DEFAULT);
+    lv_obj_set_style_transform_pivot_x(screen, LCD_H_RES / 2, LV_STATE_DEFAULT);
+    lv_obj_set_style_transform_pivot_y(screen, LCD_V_RES / 2, LV_STATE_DEFAULT);
+    ESP_LOGI(TAG, "Rotation applied: %d deg on screen %p", deg, (void *)screen);
+}
+
 void display_refresh_io_state(void)
 {
     /* Re-write TCA9554 CONFIG (all outputs) AND output register from shadow.

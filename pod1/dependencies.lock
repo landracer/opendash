@@ -64,7 +64,7 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.1.0
+    version: 6.1.1
   lvgl/lvgl:
     component_hash: 096c69af22eaf8a2b721e3913da91918c5e6bf1a762a113ec01f401aa61337a0
     dependencies: []
@@ -93,4 +93,4 @@ direct_dependencies:
 - waveshare/esp_lcd_touch_cst9217
 manifest_hash: cc7aeaca09aa048a07593d9565fce5c38ef5f17ef8cd637dafb6411276b54bed
 target: esp32s3
-version: 2.0.0
+version: 3.0.0

@@ -32,6 +32,7 @@
 #include "nvs_flash.h"
 
 #include "display_init.h"
+#include "opendash_bt_ota.h"
 #include "ui_manager.h"
 #include "espnow_master.h"
 #include "opendash_common.h"
@@ -351,8 +352,26 @@ static void ota_serial_cmd_task(void *arg)
             char *node_name = line + 3;
             trim_ascii(node_name);
             if (node_name[0] == '\0') {
-                ESP_LOGW(TAG, "Usage: ota <node>");
+                ESP_LOGW(TAG, "Usage: ota <node>  (or 'ota self' to OTA this center)");
                 continue;
+            }
+
+            /* ── OTA THIS CENTER NODE ──────────────────────────────────────────
+             * Center is the ESP-NOW master and has no external OTA trigger, so
+             * "ota self" enters BLE OTA locally. Quiesce the LVGL UI task and
+             * delete the RGB panel, then hand the 2.4 GHz radio to NimBLE.
+             * opendash_bt_ota_enter() tears down ESP-NOW, disables the task
+             * watchdog, brings up BLE OTA, and esp_restart()s on completion,
+             * timeout, or error — it does not return here. */
+            if (strcmp(node_name, "self") == 0 || strcmp(node_name, "center") == 0) {
+                ESP_LOGW(TAG, "'ota self' — entering BLE OTA on this center node");
+                ESP_LOGW(TAG, "  1) ui_manager_suspend()      (stop LVGL render)");
+                ESP_LOGW(TAG, "  2) display_pause_for_ota()   (delete RGB panel)");
+                ESP_LOGW(TAG, "  3) opendash_bt_ota_enter()   (BLE; reboots when done)");
+                ui_manager_suspend();
+                display_pause_for_ota();
+                opendash_bt_ota_enter(OPENDASH_NODE_CENTER, NULL);
+                /* Unreachable: opendash_bt_ota_enter() always esp_restart()s. */
             }
 
             opendash_node_t node;
@@ -415,7 +434,15 @@ static void show_splash_screen(void)
     /* Create splash screen */
     lv_obj_t *splash_screen = lv_obj_create(NULL);
     lv_obj_set_style_bg_color(splash_screen, lv_color_hex(0x000000), 0);
-    
+
+    /* Rotate the splash to match the main UI (display_apply_rotation rotates the
+     * main screen in ui_manager.c). The splash is a SEPARATE screen object, so
+     * without this it renders at 0° while the UI is at DISPLAY_ROTATION_DEG
+     * (180°) — the jarring flip / "lurking background" seen during boot. 0 = off. */
+#if DISPLAY_ROTATION_DEG
+    display_apply_rotation(splash_screen, DISPLAY_ROTATION_DEG);
+#endif
+
     /* Add splash image */
     lv_obj_t *splash_img = lv_image_create(splash_screen);
     lv_image_set_src(splash_img, &splash_center_dsc);

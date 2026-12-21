@@ -17,15 +17,21 @@
  *
  * GATT Service Layout:
  *   Service UUID: 0x00FF (OpenDash OTA)
- *   ├─ Char 0xFF01: OTA Control (write) — commands: BEGIN, END, ABORT
+ *   ├─ Char 0xFF01: OTA Control (write) — BEGIN, END, ABORT, VERSION, RESUME
  *   ├─ Char 0xFF02: OTA Data (write-no-response) — firmware chunks (512B max)
- *   └─ Char 0xFF03: OTA Status (notify) — progress, errors, version
+ *   ├─ Char 0xFF03: OTA Status (notify) — [state, progress%, error]
+ *   └─ Char 0xFF04: OTA Offset (read) — [bytes_received:4 LE], for RESUME
  *
- * Security:
- *   - BLE OTA is ONLY activated by an explicit ESP-NOW command from center
- *   - 30-second advertising timeout (if no connection, revert to ESP-NOW)
- *   - Firmware image validated before activation (esp_ota_end())
- *   - Rollback to factory partition on boot failure (ESP-IDF built-in)
+ * Activation:
+ *   - Slaves activate on an explicit ENTER_BT_OTA from center over ESP-NOW.
+ *   - The center has no external trigger; `ota self` (serial) enters BLE OTA
+ *     locally (ui_manager_suspend → display_pause_for_ota → enter).
+ *
+ * Timeouts:
+ *   - 5 min advertising window if no client connects (BT_OTA_ADV_TIMEOUT_MS),
+ *     then revert to ESP-NOW. Once connected, up to 30 min to complete.
+ *   - Firmware image validated before activation (esp_ota_end()).
+ *   - Rollback to factory partition on boot failure (ESP-IDF built-in).
  *
  * @note Requires NimBLE stack (CONFIG_BT_NIMBLE_ENABLED=y)
  * @note WiFi/ESP-NOW MUST be stopped before calling opendash_bt_ota_start()
@@ -108,8 +114,8 @@ typedef enum {
  *
  * @note This function blocks until OTA completes or times out.
  *       On success, the device reboots automatically.
- *       On timeout (30s no connection), returns to allow caller to
- *       re-init ESP-NOW.
+ *       On timeout (5 min no connection, BT_OTA_ADV_TIMEOUT_MS), returns to
+ *       allow the caller to re-init ESP-NOW.
  */
 esp_err_t opendash_bt_ota_start(opendash_node_t node);
 

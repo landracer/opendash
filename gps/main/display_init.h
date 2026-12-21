@@ -29,6 +29,40 @@ extern "C" {
 #define GPS_LCD_H_RES   466
 #define GPS_LCD_V_RES   466
 
+/* ────────────────────────────────────────────────────────────────────────────
+ * Display Rotation — Compensate for physical mounting orientation in the dash.
+ *
+ * 90° is applied in SOFTWARE in lvgl_flush_cb(): each flushed band is transposed
+ * into a PSRAM scratch buffer and sent to its rotated, 2-pixel-aligned region.
+ * CO5300 has NO HW swap_xy (only mirror_x), so hardware rotation is impossible.
+ *
+ * ⚠ Do NOT use the LVGL antialiased OBJECT transform (lv_obj_set_style_transform_
+ * rotation) for this: on this CO5300/QSPI + PARTIAL + RGB888 build it makes the
+ * main screen's first lv_timer_handler() run forever (stuck on splash, IDLE1
+ * task-WDT storm). Verified 2026-12-13. display_apply_rotation() is therefore a
+ * no-op for the transform; the flush path does the rotation.
+ *
+ * Set to 0 to disable rotation (content is not rotated). 90 = clockwise (right).
+ * ──────────────────────────────────────────────────────────────────────────── */
+#ifndef DISPLAY_ROTATION_DEG
+#define DISPLAY_ROTATION_DEG  90   /* 90° CW, done in software (lvgl_flush_cb). CO5300 has no HW swap_xy. */
+#endif
+
+/**
+ * @brief Rotate an LVGL screen root by an arbitrary clockwise angle using
+ * LVGL's antialiased object transform.  Used to compensate for the physical
+ * dash-mount orientation (GPS ships at 90° CW).  Positive deg = clockwise.
+ *
+ * Mirrors the proven left/right implementation (verified on hardware).
+ * lv_display_set_rotation() turned out to be a silent no-op on this
+ * CO5300/QSPI + PARTIAL-mode build (the display stayed at 0°), so the object
+ * transform — the same path left/right use for their 120° mount — is used here.
+ *
+ * @param screen  Screen root object (e.g. the UI's main screen).
+ * @param deg     Clockwise degrees (90 = 1/4 turn CW; 0 = off).
+ */
+void display_apply_rotation(lv_obj_t * screen, int deg);
+
 /**
  * @brief Initialize all display hardware.
  *
@@ -82,6 +116,16 @@ esp_err_t display_set_brightness(uint8_t brightness);
  * @brief Get current brightness level.
  */
 uint8_t display_get_brightness(void);
+
+/**
+ * @brief Quiesce the CO5300 QSPI AMOLED panel for a BLE OTA window.
+ *
+ * Blanks the panel (register 0x51) and deletes the panel driver so its QSPI
+ * DMA no longer contends with the BT controller's HCI link. Not reversible in
+ * this boot — the node reboots at the end of the OTA session.
+ * Mirrors display_pause_for_ota() on LEFT/RIGHT.
+ */
+void display_pause_for_ota(void);
 
 #ifdef __cplusplus
 }

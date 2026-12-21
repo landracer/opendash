@@ -1,8 +1,10 @@
 <!-- Licensed under Sovereign Individual License v1.0 — see LICENSE file -->
 # OpenDash — Center Display (4.3" LCD)
 
-> **Last updated:** 2026-10-21 — dated-header rollout (convention: see PROJECT_INDEX header). Content
-> unchanged in this pass; content changes stay recorded in git history and the audit ledger.
+> **Last updated:** 2026-12-07 — Display Rotation (180° dash-mount) and BLE OTA
+> sections added (center is OTA'd via `ota self`; `lv_display_set_rotation` breaks
+> the DIRECT-mode + double-FB flush, so the center uses the LVGL object transform).
+> Prior: 2026-10-21 dated-header rollout.
 
 This is the Center Display project for OpenDash, running on the Waveshare ESP32-S3-Touch-LCD-4.3 hardware.
 
@@ -258,6 +260,54 @@ This will allow end-users to **quickly switch between professional templates** w
 
 
 
+## Display Rotation (180° dash-mount orientation)
+
+The 4.3" center cluster is mounted **upside-down** in the dash, so its screen
+content is **rotated 180°** in software — both the main UI and the boot splash.
+
+> **Why not the native API?** 180° *is* a 90°-multiple, but
+> `lv_display_set_rotation()` **breaks the center's `LV_DISPLAY_RENDER_MODE_DIRECT`
+> + double-framebuffer flush path and leaves a blank panel.** So, like the
+> left/right 120° pods, the center uses LVGL's **antialiased object transform**
+> (a full rotation matrix — smooth, not the blocky pixel permutation) applied to
+> the screen root. Do **not** "simplify" this to the native rotation API — it
+> can't express the pods' 120°, and it doesn't work on this driver.
+
+| Item | Detail |
+|---|---|
+| **Angle** | `DISPLAY_ROTATION_DEG` in `main/display_init.h` — default **180**, build-overridable |
+| **API** | `display_apply_rotation(screen, deg)` in `main/display_init.c` |
+| **Applied at** | `ui_manager_init()` (main UI) **and** `show_splash_screen()` in `main/main.c` (the splash is a separate screen; without this it rendered at 0° while the UI was at 180° — the boot flip) |
+| **Tuning** | `idf.py build -DDISPLAY_ROTATION_DEG=<deg>` (0 = off) |
+| **Caveats** | Touch input not inverse-rotated (cycle screens via the BOOT button); the transient BLE-OTA screen is unrotated |
+
+## BLE OTA
+
+The center can be updated over BLE — both as the **master that pushes OTA to
+other nodes** and as a **target that is itself OTA'd**.
+
+- **OTA a slave node:** from the dash — **Config → OTA Flash → pick node** (sends
+  `ENTER_BT_OTA` over ESP-NOW), or over serial `ota <node>` (e.g. `ota left`).
+- **OTA this center:** the center is the ESP-NOW master, so nothing triggers it
+  externally. Use the serial command **`ota self`** (or `ota center`) — it runs
+  `ui_manager_suspend()` → `display_pause_for_ota()` → `opendash_bt_ota_enter()`,
+  then reboots when the transfer completes.
+
+From the desktop, push the built image with the Python client:
+
+```bash
+python3 ble_ota.py --device "OpenDash-CENTER" \
+    --chunk-size 512 --connect-retries 6 \
+    center/build/opendash_center.bin
+```
+
+The center image is ~3.5 MB, so use 512-byte chunks and a generous client
+timeout. If the link drops, re-run the command — the client resumes from the
+`0xFF04` offset character instead of re-erasing. Full protocol, CLI, and
+troubleshooting (including the center's task-WDT fix) live in
+[`../BLE_OTA.md`](../BLE_OTA.md); the GATT layout is defined in
+[`../common/include/opendash_bt_ota.h`](../common/include/opendash_bt_ota.h).
+
 ## Troubleshooting
 
 ### Display not turning on
@@ -327,11 +377,16 @@ idf.py reconfigure && idf.py build
 
 ## Next Steps
 
-- **Add I2C Master Implementation:** Poll Left, Right, and GPS displays
-- **Add OBD2/CAN Interface:** Read live engine data
-- **Add Touch Handling:** Implement touch gestures for navigation
-- **Add Configuration Menu:** Allow on-device configuration changes
-- **Add WiFi/BLE:** Enable OTA updates and companion app connectivity
+- **Per-node display config editor UI** — point-and-click PID/slot assignment
+  (Phase 2 live-apply; see PER_NODE_DISPLAY_CONFIG_SPEC.md).
+- **Full-fleet BLE OTA hardening** — POD1/POD2 recipe + a 10 s per-node
+  `ota <node>` lockout in `espnow_master.c` to defeat the double-tap race.
+- **Inverse-rotate touch input** for the 180° mount, so the touchscreen lines
+  up with the rotated UI (currently cycle screens with the BOOT button).
+
+> **Already done:** BLE OTA works both ways (center pushes to slaves; `ota self`
+> updates the center). 180° dash-mount rotation (UI + splash) is in. See the
+> sections above and [`../BLE_OTA.md`](../BLE_OTA.md).
 
 ## License
 

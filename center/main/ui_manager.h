@@ -67,6 +67,10 @@ esp_err_t ui_manager_init(const opendash_display_layout_t *layout);
  */
 esp_err_t ui_manager_start(void);
 
+/* Suspend the LVGL render task for a BLE OTA window (called before
+ * opendash_bt_ota_enter()). Mirrors ui_manager_suspend() on the gauge pods. */
+void ui_manager_suspend(void);
+
 /**
  * @brief Update a data point value on the display.
  *

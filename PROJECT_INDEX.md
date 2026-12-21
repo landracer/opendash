@@ -4,7 +4,17 @@
 > **Central reference for the entire OpenDash codebase.**
 > Start here to understand the project, then follow links to detailed documents.
 >
-> **Last updated:** 2026-10-21 (GPS canon-propagation pass: readme + agent playbook now carry the
+> **Last updated:** 2026-12-07 (Center 180° dash-mount rotation documented — §Display
+> Node Architecture's "Display Rotation" subsection now covers the center too; the center
+> also uses the LVGL object transform because `lv_display_set_rotation` breaks its
+> DIRECT-mode + double-FB flush. The center self-OTA (`ota self`) and its task-WDT fix
+> are documented in BLE_OTA.md + CHANGELOG).
+> Previous: 2026-12-05 (Left/Right 120° dash-mount rotation documented: §Display Node
+> Architecture gains a "Display Rotation" subsection + Glossary term. The two 2.8" pods
+> rotate their screen content via LVGL's antialiased **object transform** because the
+> panel is fixed glass and `lv_display_set_rotation` only does 0/90/180/270 — see
+> left/right READMEs).
+> Previous: 2026-10-21 (GPS canon-propagation pass: readme + agent playbook now carry the
 > dual-interface truth — the LC76G's I2C CASIC mirror is still the DATA read path, while the
 > hand-wired native-UART command path (`gps/main/uart_bridge.c`, mandatory mod) is what REVIVED
 > the node; residual pre-surgery claims in `gps/INTENSIVE_TODO.md`, `wiki/gps-unit.md` and
@@ -545,6 +555,31 @@ Key layout constants (defined in `ui_manager.c`):
 | `SECONDARY_BOX_Y` | +150 | Y offset from center (in arc gap) |
 | `SECONDARY_BOX_RADIUS` | 8 px | Corner radius |
 
+### Left/Right Gauge + Center — Display Rotation (dash-mount orientation)
+
+The left/right 2.8" pods mount at an oblique dash angle, so their screen content
+is **rotated 120° (clockwise)** in software. The 4.3" center cluster mounts
+**upside-down**, so its content is **rotated 180°**.
+
+LVGL's native `lv_display_set_rotation()` only supports 0/90/180/270°. The
+pods' 120° can't be expressed that way, and on the **center** the native API
+actually **breaks the `LV_DISPLAY_RENDER_MODE_DIRECT` + double-framebuffer flush
+path (blank panel)** — so **both** use LVGL's **antialiased object transform**
+(a full rotation matrix — smooth, not the blocky pixel permutation) applied to
+the screen root(s). Don't "simplify" the rotation to the native API: it can't
+express 120°, and it doesn't work on the center's DIRECT-mode driver.
+
+| Item | Left / Right | Center |
+|---|---|---|
+| **Angle** | 120° (clockwise) | 180° (upside-down mount) |
+| **Angle source** | `DISPLAY_ROTATION_DEG` in `left/main/display_init.h` / `right/main/display_init.h` (default **120**) | `DISPLAY_ROTATION_DEG` in `center/main/display_init.h` (default **180**) |
+| **API** | `display_apply_rotation(screen, deg)` in each node's `display_init.c` | `display_apply_rotation(screen, deg)` in `center/main/display_init.c` |
+| **Applied at** | `ui_manager_init()` | `ui_manager_init()` **and** `show_splash_screen()` (`center/main/main.c`) — the splash is a separate screen and was rendering at 0° otherwise (the boot flip) |
+| **Tuning** | `idf.py build -DDISPLAY_ROTATION_DEG=<deg>` (0 = off, 240 = opposite direction) | `idf.py build -DDISPLAY_ROTATION_DEG=<deg>` (0 = off) |
+| **Caveats** | Touch input not inverse-rotated (cycle via BOOT button); transient BLE-OTA screen unrotated | Same: touch not inverse-rotated; transient BLE-OTA screen unrotated |
+
+Detail + rationale: [`left/README.md`](left/README.md) · [`right/README.md`](right/README.md) · [`center/README.md`](center/README.md) — §"Display Rotation".
+
 ### Warning System
 
 Any node can trigger a warning overlay:
@@ -808,6 +843,7 @@ See [`docs/vscode-setup.md`](docs/vscode-setup.md).
 | **Primary Value** | Large numeric readout centered in the arc (XXLARGE font). |
 | **PSRAM** | 8 MB pseudo-static RAM on ESP32-S3. Holds LVGL frame buffers. |
 | **RGB Interface** | Parallel 16-bit (RGB565) display interface. Used after SPI init on ST7701S. |
+| **Display Rotation** | Software rotation of the Left/Right gauge screen content (default 120°) via LVGL's antialiased object transform — the panel is fixed glass and LVGL's native display-rotation API only does 0/90/180/270°. See the Left/Right READMEs §"Display Rotation". |
 | **Secondary Box** | Small info box in the arc gap (bottom). Shows label, value, and unit. |
 | **Section** | A configurable region of any screen that displays one data point. |
 | **ST7701S** | LCD controller IC on the 2.8" Waveshare boards. Inits via 3-wire SPI, then RGB parallel. |

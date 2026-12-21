@@ -39,7 +39,7 @@ extern "C" {
  * Or change the default here for a permanent setting.
  * ──────────────────────────────────────────────────────────────────────────── */
 #ifndef DISPLAY_ROTATION_DEG
-#define DISPLAY_ROTATION_DEG  0   /* 0 = stock orientation */
+#define DISPLAY_ROTATION_DEG  90   /* 90° = dash cluster mount */
 #endif
 
 /**

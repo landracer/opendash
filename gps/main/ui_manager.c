@@ -181,6 +181,9 @@ static void create_screen_layout(void)
     lv_obj_clear_flag(screen_main, LV_OBJ_FLAG_SCROLLABLE);
 
     /* ── Background image ── */
+    /* The full-screen background image is NOT the render-hang cause (confirmed:
+     * it renders fine at rotation=0). The hang was the 90° LVGL object transform
+     * (see display_init.h). Image kept for the intended look. */
 #if HAS_BACKGROUND_IMAGE
     lv_obj_t *bg = lv_image_create(screen_main);
     lv_image_set_src(bg, &background_gps_dsc);
@@ -567,6 +570,7 @@ static void ui_render_task(void *pvParameters)
 {
     ESP_LOGI(TAG, "UI render task started");
     uint32_t keepalive_counter = 0;
+    uint32_t iter = 0;
 
     while (1) {
         if (display_lvgl_lock(10)) {
@@ -578,9 +582,18 @@ static void ui_render_task(void *pvParameters)
                     lv_obj_invalidate(screen_main);
                 }
             }
+            /* Keep a stall watchdog on the render handler: a single call that
+             * blocks >200 ms would starve IDLE1 and hold the panel stale. */
+            uint32_t t0 = (uint32_t)esp_log_timestamp();
             lv_timer_handler();
+            uint32_t dt = (uint32_t)esp_log_timestamp() - t0;
+            if (dt > 200) {
+                ESP_LOGW(TAG, "render: lv_timer_handler stalled %lu ms (iter=%lu)",
+                         (unsigned long)dt, (unsigned long)iter);
+            }
             display_lvgl_unlock();
         }
+        iter++;
         vTaskDelay(pdMS_TO_TICKS(10));  /* ~100 FPS render rate */
     }
 }
@@ -605,6 +618,11 @@ esp_err_t ui_manager_init(const opendash_display_layout_t *layout)
     if (display_lvgl_lock(1000)) {
         create_screen_layout();
         lv_scr_load(screen_main);
+        /* Rotate the UI for the dash-mount orientation (90° CW for GPS).
+         * LVGL antialiased object transform — same proven path as left/right. */
+#if DISPLAY_ROTATION_DEG
+        display_apply_rotation(screen_main, DISPLAY_ROTATION_DEG);
+#endif
         /* Register touch swipe for mode cycling */
         lv_obj_add_event_cb(screen_main, touch_swipe_handler, LV_EVENT_PRESSED, NULL);
         lv_obj_add_event_cb(screen_main, touch_swipe_handler, LV_EVENT_RELEASED, NULL);
@@ -646,6 +664,21 @@ esp_err_t ui_manager_start(void)
 
     ESP_LOGI(TAG, "UI tasks running (update=core0, render=core1)");
     return ESP_OK;
+}
+
+void ui_manager_suspend(void)
+{
+    /* ui_render (LVGL @ ~100 FPS, core 1) is the main CPU + QSPI-DMA hog and
+     * ui_update (core 0) feeds it. Neither is subscribed to the task WDT, so
+     * a plain suspend is safe (unlike the center — no esp_task_wdt_delete). */
+    if (ui_render_task_handle) {
+        vTaskSuspend(ui_render_task_handle);
+        ESP_LOGW(TAG, "ui_render suspended (BLE OTA)");
+    }
+    if (ui_update_task_handle) {
+        vTaskSuspend(ui_update_task_handle);
+        ESP_LOGW(TAG, "ui_update suspended (BLE OTA)");
+    }
 }
 
 void ui_manager_update_value(uint16_t data_point_id, float value)
