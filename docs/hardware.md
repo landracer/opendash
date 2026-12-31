@@ -95,9 +95,11 @@
 > **Note:** Left and right units use identical hardware and firmware. The unit's
 > role (left vs. right) is configured via NVS at first boot or via the companion app.
 >
-> **Note:** Both pods rotate their screen content **120°** for the oblique dash-mount
-> orientation, via LVGL's antialiased object transform (`DISPLAY_ROTATION_DEG`). See
-> `left/README.md` §"Display Rotation" for the rationale and tuning.
+> **Note:** Both pods rotate their screen content for the oblique dash-mount
+> orientation, in the **LVGL flush path** (software inverse-rotation of the full
+> frame — the LVGL object transform hung the render pipeline on this ST7701S).
+> Each pod has its own tuned angle in `DISPLAY_ROTATION_DEG` (left = **220°**,
+> right = **120°**). See `left/README.md` §"Display Rotation" for rationale + tuning.
 
 ---
 

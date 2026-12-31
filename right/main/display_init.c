@@ -30,6 +30,7 @@
 
 #include <stdbool.h>
 #include <string.h>
+#include <math.h>   /* sinf/cosf for arbitrary-angle rotation precompute */
 
 #include "esp_log.h"
 #include "esp_lcd_panel_ops.h"
@@ -80,6 +81,19 @@ static spi_device_handle_t      s_spi_dev     = NULL;
 static i2c_master_bus_handle_t  s_i2c_bus     = NULL;
 static i2c_master_dev_handle_t  s_tca_dev     = NULL;
 static i2c_master_dev_handle_t  s_gt911_dev   = NULL;
+
+/* ── Software rotation (arbitrary angle) — replaces the LVGL object transform ──
+ * lv_obj_set_style_transform_rotation hangs the render pipeline on this hardware,
+ * so we never use it. Instead LVGL (DIRECT mode) renders the full unrotated frame
+ * into s_logical_fb, and the flush callback inverse-rotates it into the panel
+ * framebuffer s_panel_fb (which the RGB panel is scanning out). On the 480x480
+ * round display the visible circle is invariant under rotation about the center,
+ * so this is visually lossless. */
+static uint16_t   *s_logical_fb  = NULL;  /* LVGL DIRECT-mode buffer (unrotated full frame) */
+static uint16_t   *s_panel_fb    = NULL;  /* Panel framebuffer — rotated pixels written here */
+static int32_t     s_rot_sin15   = 0;     /* sin(deg)*32768, precomputed */
+static int32_t     s_rot_cos15   = 0;     /* cos(deg)*32768, precomputed */
+static int         s_rot_deg     = 0;     /* 0 = no rotation (memcpy path) */
 
 /* Shadow register for TCA9554 output port.
  * The TCA9554 OUTPUT register readback is unreliable after RGB panel DMA starts
@@ -536,7 +550,7 @@ static esp_err_t rgb_panel_init(void)
             .vsync_front_porch  = 8,
         },
         .data_width     = 16,
-        .num_fbs        = 2,  /* Double framebuffer for tear-free vsync rendering (TODO #12 parity with left) */
+        .num_fbs        = 1,  /* Single framebuffer — rotation is done logical->panel in the flush path */
         .bounce_buffer_size_px = LCD_BOUNCE_BUFFER_SIZE,  /* 20-line bounce buffer — prevents PSRAM DMA contention artifacts */
         .hsync_gpio_num = LCD_PIN_HSYNC,
         .vsync_gpio_num = LCD_PIN_VSYNC,
@@ -628,18 +642,50 @@ static IRAM_ATTR bool on_vsync_event(esp_lcd_panel_handle_t panel,
     return high_task_wakeup == pdTRUE;
 }
 
+/* ── Full-frame arbitrary-angle rotation (nearest-neighbor, RGB565, integer) ──
+ * Replaces the LVGL object transform (lv_obj_set_style_transform_rotation), which
+ * hangs the render pipeline on this hardware. dst[dy][dx] = src[lx][ly] where
+ * (lx,ly) is the inverse-CW-rotation of (dx,dy) about (cx,cy). Out-of-frame pixels
+ * (the rotated corners) are filled with background — hidden by the round bezel. */
+static void rotate_frame_rgb565(const uint16_t *src, uint16_t *dst,
+                                int W, int H, int cx, int cy,
+                                int32_t sin15, int32_t cos15)
+{
+    for (int dy = 0; dy < H; dy++) {
+        int32_t    b    = dy - cy;
+        uint16_t  *drow = dst + (size_t)dy * W;
+        for (int dx = 0; dx < W; dx++) {
+            int32_t    a    = dx - cx;
+            int32_t      lx = cx + ((a * cos15 - b * sin15) >> 15);
+            int32_t      ly = cy + ((a * sin15 + b * cos15) >> 15);
+            if (lx >= 0 && lx < W && ly >= 0 && ly < H) {
+                drow[dx] = src[(size_t)ly * W + lx];
+            } else {
+                drow[dx] = 0x0000;
+            }
+        }
+    }
+}
+
 /**
- * @brief LVGL flush callback — double-framebuffer + vsync synchronization.
+ * @brief LVGL flush callback — rotate the full logical frame into the panel.
+ *
+ * LVGL (DIRECT mode) renders the entire (unrotated) frame into s_logical_fb and
+ * then calls this. We rotate it into the panel framebuffer s_panel_fb, which the
+ * RGB panel is scanning out. No LVGL object transform is used (it hangs render).
  */
 static void lvgl_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
-    esp_lcd_panel_handle_t panel = lv_display_get_user_data(disp);
-    esp_lcd_panel_draw_bitmap(panel,
-        area->x1, area->y1,
-        area->x2 + 1, area->y2 + 1,
-        px_map);
-    /* Wait for vsync before returning — prevents writing to the displayed buffer */
-    xSemaphoreTake(s_vsync_sem, pdMS_TO_TICKS(100));
+    (void)area;
+    (void)px_map;
+    if (s_rot_deg != 0) {
+        rotate_frame_rgb565(s_logical_fb, s_panel_fb,
+                            LCD_H_RES, LCD_V_RES,
+                            LCD_H_RES / 2, LCD_V_RES / 2,
+                            s_rot_sin15, s_rot_cos15);
+    } else if (s_logical_fb && s_panel_fb) {
+        memcpy(s_panel_fb, s_logical_fb, (size_t)LCD_H_RES * LCD_V_RES * sizeof(uint16_t));
+    }
     lv_display_flush_ready(disp);
 }
 
@@ -664,12 +710,33 @@ static esp_err_t lvgl_init_internal(void)
     lv_display_set_flush_cb(s_lvgl_disp, lvgl_flush_cb);
     lv_display_set_user_data(s_lvgl_disp, s_panel);
 
-    /* Get the two hardware framebuffers for direct rendering */
-    void *fb0 = NULL, *fb1 = NULL;
-    ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(s_panel, 2, &fb0, &fb1));
-    size_t fb_size = LCD_H_RES * LCD_V_RES * sizeof(uint16_t);
-    lv_display_set_buffers(s_lvgl_disp, fb0, fb1, fb_size,
+    /* Panel framebuffer (num_fbs=1) — the RGB panel continuously scans this; we
+     * write the ROTATED frame into it from the flush callback. */
+    size_t fb_size = (size_t)LCD_H_RES * LCD_V_RES * sizeof(uint16_t);
+    ESP_ERROR_CHECK(esp_lcd_rgb_panel_get_frame_buffer(s_panel, 1, (void **)&s_panel_fb));
+
+    /* Separate logical framebuffer — LVGL (DIRECT mode) renders the full unrotated
+     * frame here; the flush callback rotates it into s_panel_fb. */
+    s_logical_fb = (uint16_t *)heap_caps_aligned_alloc(64, fb_size, MALLOC_CAP_SPIRAM);
+    if (!s_logical_fb) {
+        ESP_LOGE(TAG, "Failed to allocate logical framebuffer (%zu bytes)", fb_size);
+        return ESP_FAIL;
+    }
+    lv_display_set_buffers(s_lvgl_disp, s_logical_fb, NULL, fb_size,
                            LV_DISPLAY_RENDER_MODE_DIRECT);
+
+    /* Precompute arbitrary-angle rotation (done in the flush path, NOT via the
+     * LVGL object transform which hangs render on this hardware). */
+    s_rot_deg = DISPLAY_ROTATION_DEG;
+    if (s_rot_deg != 0) {
+        double rad = (double)s_rot_deg * 3.14159265358979323846 / 180.0;
+        s_rot_sin15 = (int32_t)(sinf(rad) * 32768.0);
+        s_rot_cos15 = (int32_t)(cosf(rad) * 32768.0);
+        ESP_LOGI(TAG, "Software rotation: %d deg (sin15=%ld cos15=%ld)",
+                 s_rot_deg, (long)s_rot_sin15, (long)s_rot_cos15);
+    } else {
+        ESP_LOGI(TAG, "No rotation (DISPLAY_ROTATION_DEG=0)");
+    }
 
     const esp_timer_create_args_t tick_args = {
         .callback = lvgl_tick_cb,
@@ -716,14 +783,12 @@ void display_lvgl_unlock(void)
  */
 void display_apply_rotation(lv_obj_t * screen, int deg)
 {
-    if (!screen) return;
-    /* Guarantee the transform layer spans the whole panel (screens normally
-     * auto-size to the display; setting it explicitly is harmless). */
-    lv_obj_set_size(screen, LCD_H_RES, LCD_V_RES);
-    lv_obj_set_style_transform_rotation(screen, deg * 10, LV_STATE_DEFAULT);
-    lv_obj_set_style_transform_pivot_x(screen, LCD_H_RES / 2, LV_STATE_DEFAULT);
-    lv_obj_set_style_transform_pivot_y(screen, LCD_V_RES / 2, LV_STATE_DEFAULT);
-    ESP_LOGI(TAG, "Rotation applied: %d deg on screen %p", deg, (void *)screen);
+    (void)screen;
+    /* Rotation is handled in the flush path (rotate_frame_rgb565 in lvgl_flush_cb),
+     * NOT via the LVGL object transform (lv_obj_set_style_transform_rotation), which
+     * hangs the render pipeline on this hardware. This is a deliberate no-op: the
+     * screen content is rotated when it is flushed to the panel framebuffer. */
+    ESP_LOGI(TAG, "Rotation handled in flush path (deg=%d) — object transform not used", deg);
 }
 
 void display_refresh_io_state(void)

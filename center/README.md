@@ -267,11 +267,15 @@ content is **rotated 180°** in software — both the main UI and the boot splas
 
 > **Why not the native API?** 180° *is* a 90°-multiple, but
 > `lv_display_set_rotation()` **breaks the center's `LV_DISPLAY_RENDER_MODE_DIRECT`
-> + double-framebuffer flush path and leaves a blank panel.** So, like the
-> left/right 120° pods, the center uses LVGL's **antialiased object transform**
-> (a full rotation matrix — smooth, not the blocky pixel permutation) applied to
-> the screen root. Do **not** "simplify" this to the native rotation API — it
-> can't express the pods' 120°, and it doesn't work on this driver.
+> + double-framebuffer flush path and leaves a blank panel.** So the center uses
+> LVGL's **antialiased object transform** (a full rotation matrix — smooth, not the
+> blocky pixel permutation) applied to the screen root. Do **not** "simplify" this
+> to the native rotation API — it doesn't work on this driver.
+>
+> **Center vs. left/right:** the object transform *works* here at 180°. The left/right
+> ST7701S pods, at an arbitrary oblique angle, **hung the render pipeline with the
+> object transform** and instead rotate in the **LVGL flush path** (software
+> inverse-rotation) — see `left/README.md` / `right/README.md` §"Display Rotation".
 
 | Item | Detail |
 |---|---|

@@ -4,16 +4,16 @@
 > **Central reference for the entire OpenDash codebase.**
 > Start here to understand the project, then follow links to detailed documents.
 >
-> **Last updated:** 2026-12-07 (Center 180° dash-mount rotation documented — §Display
-> Node Architecture's "Display Rotation" subsection now covers the center too; the center
-> also uses the LVGL object transform because `lv_display_set_rotation` breaks its
-> DIRECT-mode + double-FB flush. The center self-OTA (`ota self`) and its task-WDT fix
-> are documented in BLE_OTA.md + CHANGELOG).
-> Previous: 2026-12-05 (Left/Right 120° dash-mount rotation documented: §Display Node
-> Architecture gains a "Display Rotation" subsection + Glossary term. The two 2.8" pods
-> rotate their screen content via LVGL's antialiased **object transform** because the
-> panel is fixed glass and `lv_display_set_rotation` only does 0/90/180/270 — see
-> left/right READMEs).
+> **Last updated:** 2026-12-26 (Left/Right rotation moved to the LVGL **flush path**: the
+> object transform HUNG the render pipeline on the ST7701S (splash freeze + IDLE1 WDT),
+> so left/right now software-inverse-rotate the full frame in `lvgl_flush_cb()`. Tuned
+> per-pod: left **220°**, right **120°**. §Display Rotation updated; the center still
+> uses the object transform at 180° and is unchanged. See left/right READMEs + CHANGELOG).
+> Previous: 2026-12-07 (Center 180° dash-mount rotation documented — the center uses the
+> LVGL object transform because `lv_display_set_rotation` breaks its DIRECT-mode +
+> double-FB flush. Center self-OTA (`ota self`) + task-WDT fix: BLE_OTA.md + CHANGELOG).
+> Previous: 2026-12-05 (Left/Right 120° dash-mount rotation documented — originally via
+> the LVGL object transform; now superseded by the flush-path approach).
 > Previous: 2026-10-21 (GPS canon-propagation pass: readme + agent playbook now carry the
 > dual-interface truth — the LC76G's I2C CASIC mirror is still the DATA read path, while the
 > hand-wired native-UART command path (`gps/main/uart_bridge.c`, mandatory mod) is what REVIVED
@@ -557,26 +557,36 @@ Key layout constants (defined in `ui_manager.c`):
 
 ### Left/Right Gauge + Center — Display Rotation (dash-mount orientation)
 
-The left/right 2.8" pods mount at an oblique dash angle, so their screen content
-is **rotated 120° (clockwise)** in software. The 4.3" center cluster mounts
-**upside-down**, so its content is **rotated 180°**.
+The left/right 2.8" round pods (ST7701S, 480×480, `LV_DISPLAY_RENDER_MODE_DIRECT`)
+mount at an oblique dash angle; the 4.3" center cluster (ST7262, 800×480) mounts
+**upside-down**. All three rotate their content **in software** — the panels are
+fixed glass that can't physically re-orient — but the two mechanisms differ:
 
-LVGL's native `lv_display_set_rotation()` only supports 0/90/180/270°. The
-pods' 120° can't be expressed that way, and on the **center** the native API
-actually **breaks the `LV_DISPLAY_RENDER_MODE_DIRECT` + double-framebuffer flush
-path (blank panel)** — so **both** use LVGL's **antialiased object transform**
-(a full rotation matrix — smooth, not the blocky pixel permutation) applied to
-the screen root(s). Don't "simplify" the rotation to the native API: it can't
-express 120°, and it doesn't work on the center's DIRECT-mode driver.
+- **Left / Right** — arbitrary oblique angle. LVGL's object transform **hung the
+  render pipeline** on the ST7701S (splash freeze + IDLE1 task-WDT), so they rotate
+  in the **LVGL flush path**: LVGL renders the unrotated frame into `s_logical_fb`
+  and `lvgl_flush_cb()` inverse-rotates it into `s_panel_fb` via
+  `rotate_frame_rgb565()` (integer q15, nearest-neighbor). `num_fbs = 1`;
+  `display_apply_rotation()` is now a **no-op**. Angles tuned per-pod on the bench:
+  left **220°**, right **120°**. This mirrors the working GPS node's 90° transpose
+  (`gps/main/display_init.c`).
+- **Center** — 180°. The object transform **works** here (and the native API breaks
+  the DIRECT-mode + double-FB flush → blank panel), so it keeps the **LVGL object
+  transform** via `display_apply_rotation(screen, 180)` in `ui_manager_init()` +
+  the splash. Unchanged by the left/right flush-path fix.
+
+LVGL's native `lv_display_set_rotation()` only supports 0/90/180/270° and doesn't
+work on these DIRECT-mode drivers — don't "simplify" to it.
 
 | Item | Left / Right | Center |
 |---|---|---|
-| **Angle** | 120° (clockwise) | 180° (upside-down mount) |
-| **Angle source** | `DISPLAY_ROTATION_DEG` in `left/main/display_init.h` / `right/main/display_init.h` (default **120**) | `DISPLAY_ROTATION_DEG` in `center/main/display_init.h` (default **180**) |
-| **API** | `display_apply_rotation(screen, deg)` in each node's `display_init.c` | `display_apply_rotation(screen, deg)` in `center/main/display_init.c` |
-| **Applied at** | `ui_manager_init()` | `ui_manager_init()` **and** `show_splash_screen()` (`center/main/main.c`) — the splash is a separate screen and was rendering at 0° otherwise (the boot flip) |
-| **Tuning** | `idf.py build -DDISPLAY_ROTATION_DEG=<deg>` (0 = off, 240 = opposite direction) | `idf.py build -DDISPLAY_ROTATION_DEG=<deg>` (0 = off) |
-| **Caveats** | Touch input not inverse-rotated (cycle via BOOT button); transient BLE-OTA screen unrotated | Same: touch not inverse-rotated; transient BLE-OTA screen unrotated |
+| **Angle** | **220°** (left) / **120°** (right) — oblique, tuned on the bench | **180°** (upside-down mount) |
+| **Mechanism** | Flush-path inverse rotation in `lvgl_flush_cb()` (`rotate_frame_rgb565()`); `num_fbs = 1`; `s_logical_fb` → `s_panel_fb` | LVGL object transform on the screen root |
+| **Angle source** | `DISPLAY_ROTATION_DEG` in `left/main/display_init.h` (220) / `right/main/display_init.h` (120) | `DISPLAY_ROTATION_DEG` in `center/main/display_init.h` (180) |
+| **API** | `display_apply_rotation(screen, deg)` — **no-op** (rotation happens in the flush path) | `display_apply_rotation(screen, deg)` — object transform |
+| **Applied at** | Every LVGL refresh (per-frame in the flush cb → covers gauge, odo, splash, BLE-OTA) | `ui_manager_init()` **and** `show_splash_screen()` (`center/main/main.c`) |
+| **Tuning** | `idf.py build -DDISPLAY_ROTATION_DEG=<deg>` (0 = off) | `idf.py build -DDISPLAY_ROTATION_DEG=<deg>` (0 = off) |
+| **Caveats** | Touch input not inverse-rotated (cycle via BOOT button) | Touch input not inverse-rotated (cycle via BOOT button) |
 
 Detail + rationale: [`left/README.md`](left/README.md) · [`right/README.md`](right/README.md) · [`center/README.md`](center/README.md) — §"Display Rotation".
 

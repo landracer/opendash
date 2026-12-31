@@ -1,8 +1,11 @@
 <!-- Licensed under Sovereign Individual License v1.0 — see LICENSE file -->
 # OpenDash — Right Gauge Pod (2.8" Round LCD)
 
-> **Last updated:** 2026-12-05 — added §Display Rotation (120° dash-mount orientation): LVGL
-> object-transform rationale (why not `lv_display_set_rotation`), config, tuning, and caveats.
+> **Last updated:** 2026-12-26 — §Display Rotation rewritten: rotation is now done in the
+> LVGL **flush path** (software inverse-rotation of the full frame), because the LVGL
+> **object transform hung the render pipeline** on this ST7701S (splash freeze + IDLE1 WDT).
+> Right pod tuned to **120°**. See §"Display Rotation".
+> Prior: 2026-12-05 — §Display Rotation added (originally via the LVGL object transform — now superseded).
 > Prior: 2026-10-21 dated-header rollout (convention: see PROJECT_INDEX header).
 
 ESP-IDF project for the Right gauge pod in the OpenDash racecar dashboard system.
@@ -256,53 +259,67 @@ Reverts to normal blue when below threshold.
 Default gauge pages: **3 gauge + 1 odo** (see `s_gauge_pages[]` in `ui_manager.c`).
 Up to `GAUGE_PAGE_MAX` (8) pages can be defined at compile time.
 
-## Display Rotation (120° Dash-Mount Orientation)
+## Display Rotation (dash-mount orientation — flush-path software rotation)
 
-The two 2.8" pods are mounted at an oblique angle in the dash, so the screen
-content is **rotated 120° (clockwise)** relative to the panel's native
-orientation. This happens **in software at the LVGL layer**: the 480×480 RGB
-panel is fixed glass that cannot physically re-orient, and LVGL's native
-`lv_display_set_rotation()` only supports **0 / 90 / 180 / 270°**. A 120° (or
-any non-90°-multiple) angle is an *arbitrary* rotation, so we use LVGL's
-**antialiased object transform** — a full 2-D rotation matrix, not a pixel
-shuffle — applied to the two screen roots.
+This 2.8" round pod (ST7701S, 480×480 RGB565, `LV_DISPLAY_RENDER_MODE_DIRECT`)
+mounts at an oblique angle in the dash, so the screen content is **rotated in
+software** relative to the panel's native orientation. The 480×480 panel is fixed
+glass that cannot physically re-orient. The **left** pod uses the identical
+mechanism at its own tuned angle (see `left/README.md`).
 
-**Why the object transform, not the native rotation API?** The other display
-nodes that need a fixed 90°-multiple mount use LVGL's cheaper native
-`lv_display_set_rotation()` (0/90/180/270° only). Left/right's 120° dash-mount
-is *not* a 90°-multiple, so the native path cannot express it — the antialiased
-object transform is the minimal change that can. (Do not "simplify" this to the
-native API — it would silently drop the 120° and render upright.)
+### How it works — rotation in the LVGL flush path (not LVGL's transform)
+
+- LVGL (DIRECT mode, `num_fbs = 1`) renders the full **unrotated** frame into a
+  dedicated logical framebuffer `s_logical_fb` in PSRAM.
+- `lvgl_flush_cb()` then **inverse-rotates** that frame into the panel framebuffer
+  `s_panel_fb` via `rotate_frame_rgb565()` — a per-pixel nearest-neighbor mapping
+  using integer q15 math (`sin15`/`cos15` precomputed once at init), with any
+  out-of-frame corners filled with the background color.
+
+**Why not LVGL's own rotation APIs?**
+- LVGL's **native** `lv_display_set_rotation()` only supports **0 / 90 / 180 / 270°** —
+  an oblique dash angle can't be expressed natively.
+- LVGL's **antialiased object transform** (`lv_obj_set_style_transform_rotation`) was
+  tried first and **hung the render pipeline on this ST7701S + DIRECT-mode driver** —
+  stuck on the splash screen with IDLE1 task-WDT storms. A plain `0°` (no transform)
+  booted clean, and the working GPS node does its 90° in the flush path — so the
+  object transform on this panel is the culprit. `display_apply_rotation()` is
+  therefore now a **deliberate no-op** (kept only so existing call sites compile).
+- The proven reference is the **GPS node's flush-path 90° transpose**
+  (`gps/main/display_init.c`): 90° is a clean pixel permutation; an oblique angle
+  needs the per-pixel inverse mapping used here. Both are "rotate in the flush path,"
+  so the left/right pods now share that working pattern.
+
+> **Round-panel note:** the active area is a circle inscribed in 480×480. A circle is
+> invariant under rotation about its center, so rotating the content keeps the visible
+> area intact — the (rotated) corners that fall outside the logical frame are hidden by
+> the round bezel and filled with background. No clipping, no black wedges.
+
+### Config & tuning
 
 | Item | Detail |
 |---|---|
-| **Mechanism** | LVGL object transform: `lv_obj_set_style_transform_rotation` / `_transform_pivot_x` / `_transform_pivot_y`. Smooth + antialiased — **not** the blocky 0/90/180/270 pixel permutation. |
-| **What rotates** | Both screen roots — `screen_gauge` (every gauge page) and `screen_odo` (odometer). All gauge pages inherit it; no per-page work. |
-| **Angle config** | `DISPLAY_ROTATION_DEG` in `right/main/display_init.h` — default **120** (clockwise). |
-| **Implementation** | `display_apply_rotation(screen, deg)` in `right/main/display_init.c` |
-| **Applied at** | `ui_manager_init()` in `right/main/ui_manager.c`, after `create_gauge_screen()` + `create_odo_screen()` |
-| **LVGL units** | Rotation stored in **quarter-degrees** (1° = 4); pivot at panel center (`LCD_H_RES/2`, `LCD_V_RES/2`) so it turns in place |
+| **Mechanism** | Flush-path inverse rotation — `rotate_frame_rgb565()` called from `lvgl_flush_cb()` in `main/display_init.c`. Integer q15, nearest-neighbor. |
+| **Angle** | `DISPLAY_ROTATION_DEG` in `main/display_init.h` — **120°** (tuned on the bench for the right slot). Higher value = further counter-clockwise; lower = clockwise. |
+| **Buffers** | `num_fbs = 1`; LVGL renders into `s_logical_fb` (DIRECT mode); the rotated frame is written to `s_panel_fb`. |
+| **API** | `display_apply_rotation(screen, deg)` — **no-op**; logs that rotation is handled in the flush path. |
+| **Coverage** | Per-frame in the flush callback, so **every** screen (gauge, odometer, splash, BLE-OTA overlay) is rotated with no per-screen work. |
 
-**Tuning (no re-code — build-time override):**
+Tune the angle (no re-code):
 
 ```bash
-idf.py build -DDISPLAY_ROTATION_DEG=115   # fine-tune the angle
-idf.py build -DDISPLAY_ROTATION_DEG=240   # opposite direction (120° CCW)
+idf.py build -DDISPLAY_ROTATION_DEG=115   # clockwise            (-5°)
+idf.py build -DDISPLAY_ROTATION_DEG=125   # counter-clockwise    (+5°)
 idf.py build -DDISPLAY_ROTATION_DEG=0     # disable → native orientation
 ```
+(or edit `DISPLAY_ROTATION_DEG` directly in `main/display_init.h`).
 
 > **Caveats (known & intentional):**
-> - **Touch input is not inverse-rotated.** LVGL's *input* transform also only
->   supports 0/90/180/270°, so if a touch indev is registered the swipe-to-cycle
->   gesture will be off-axis. The **BOOT button** (GPIO 0) still cycles screens
->   correctly at any angle — use it. (Rotating raw touch coordinates by the
->   inverse angle around the panel center would enable oblique swiping; not
->   implemented yet.)
-> - **The BLE-OTA "WAITING" screen** (created ad hoc in `main.c`) is *not*
->   rotated — it is a transient overlay shown only while entering BLE OTA.
-> - **Performance:** a full-screen transform layer adds per-frame CPU/PSRAM
->   cost. On the 480×480 panel this is well within budget; watch frame time only
->   if combined with a heavy full-bleed background image.
+> - **Touch input is not inverse-rotated.** The **BOOT button** (GPIO 0) still cycles
+>   screens correctly at any angle — use it. (Inverse-rotating raw touch coordinates
+>   around the panel center would enable oblique swiping; not implemented yet.)
+> - **Performance:** a full 480×480 nearest-neighbor rotate is ≈10 ms of CPU on the
+>   render core per frame — well within budget for the static dash gauges.
 
 ## Unit Conversion
 

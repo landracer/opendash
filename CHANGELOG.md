@@ -1,9 +1,10 @@
 <!-- Licensed under Sovereign Individual License v1.0 — see LICENSE file -->
 # OpenDash Changelog
 
-> **Last updated:** 2026-12-13 — GPS BLE-OTA reliability fix (NimBLE host pinned
-> to core 1, matching the working Left/Right nodes) added to [Unreleased].
-> Prior: 2026-12-07 (Center 180° rotation + center BLE-OTA WDT crash fix).
+> **Last updated:** 2026-12-26 — Left/Right gauge rotation moved to the LVGL **flush
+> path** (the object transform was hanging the render pipeline on the ST7701S) added to
+> [Unreleased] → Fixed.
+> Prior: 2026-12-13 (GPS BLE-OTA reliability fix — NimBLE host pinned to core 1, matching the working Left/Right nodes).
 
 >
 > **Versioning policy.** Public versioning starts at **v0.1.0 (2026-10-02)** — the first
@@ -189,6 +190,23 @@
 
 ### Fixed
 
+- **Left/Right gauge rotation — object transform → LVGL flush-path software rotation
+  (2026-12-26):** the left/right 2.8" round pods (ST7701S, 480×480,
+  `LV_DISPLAY_RENDER_MODE_DIRECT`) were hung **stuck on the splash screen with IDLE1
+  task-WDT storms** whenever the LVGL **object transform**
+  (`lv_obj_set_style_transform_rotation`) was active at their oblique dash angle. A
+  plain 0° (no transform) booted clean, isolating the transform as the culprit on this
+  panel. **Fix:** rotation now happens in the **LVGL flush path** — LVGL (DIRECT mode,
+  `num_fbs = 1`) renders the unrotated frame into a dedicated `s_logical_fb`, and
+  `lvgl_flush_cb()` **inverse-rotates** the full frame into the panel framebuffer
+  `s_panel_fb` via `rotate_frame_rgb565()` (integer q15, nearest-neighbor; out-of-frame
+  corners → background, invisible on the round bezel). This mirrors the working GPS
+  node's 90° flush-path transpose (`gps/main/display_init.c`). `display_apply_rotation()`
+  is now a deliberate no-op. Angles tuned per-pod on the bench (cross-swap verified):
+  **left = 220°, right = 120°** in `DISPLAY_ROTATION_DEG`. Verified on hardware: both
+  pods boot past the splash, render the rotated UI, and run with **0 TWDT**. Center
+  (180°, ST7262) is unaffected — it keeps the object transform, which works there.
+  Documented in the left/right READMEs + PROJECT_INDEX + docs/hardware.md.
 - Every `xTaskCreate*` call site now checks its return value and cleans up on
   failure (bt_ota worker, MD UART RX, SD logger flush, ota_serial_cmd,
   boost_live push) — previously silent on failure.

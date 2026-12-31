@@ -32,16 +32,21 @@ extern "C" {
 /* ────────────────────────────────────────────────────────────────────────────
  * Display Rotation — dash-mount orientation (arbitrary angle)
  *
- * LVGL's native lv_display_set_rotation() only supports 0/90/180/270 (a cheap
- * pixel permutation).  These gauges sit at ~120° in the dash — an arbitrary
- * angle LVGL cannot express natively — so we rotate the screen content via
- * LVGL's antialiased object transform instead (see display_apply_rotation()).
+ * The pod sits at an oblique dash angle that LVGL's native
+ * lv_display_set_rotation() cannot express (it only does 0/90/180/270).
+ * LVGL's *object transform* was tried first but HUNG the render pipeline on
+ * this ST7701S + DIRECT-mode driver (splash freeze + IDLE1 WDT), so rotation is
+ * now done in the flush path: LVGL renders the unrotated frame into
+ * s_logical_fb and lvgl_flush_cb() inverse-rotates it into s_panel_fb via
+ * rotate_frame_rgb565(). See display_init.c and the README §"Display Rotation".
+ * display_apply_rotation() is therefore a deliberate no-op now.
  *
- * 0 = no rotation; otherwise clockwise degrees (e.g. 120).
- * Override at build time:  idf.py build -DDISPLAY_ROTATION_DEG=115
+ * 0 = no rotation; otherwise the flush-path angle (higher value = further
+ * counter-clockwise). Tuned on the bench for the left slot.
+ * Override at build time:  idf.py build -DDISPLAY_ROTATION_DEG=<deg>
  * ──────────────────────────────────────────────────────────────────────────── */
 #ifndef DISPLAY_ROTATION_DEG
-#define DISPLAY_ROTATION_DEG  120   /* 120° = dash cluster mount (left/right) */
+#define DISPLAY_ROTATION_DEG  220   /* Left gauge: dash cluster mount (tuned CCW on bench) */
 #endif
 
 /* ────────────────────────────────────────────────────────────────────────────
